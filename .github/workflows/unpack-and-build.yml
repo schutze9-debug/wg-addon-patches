@@ -1,0 +1,83 @@
+name: Unpack and Build WireGuard Add-on
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Unpack ZIP and adapt to template layout
+        run: |
+          set -euo pipefail
+          test -f wireguard-standalone-addon.zip
+          TMPUNZIP="$(mktemp -d)"
+          unzip -o wireguard-standalone-addon.zip -d "$TMPUNZIP"
+
+          echo "=== Template sample patch preview ==="
+          find patches/src/main/kotlin -type f -name '*.kt' -exec head -n 60 {} + || true
+
+          # 1) 템플릿 샘플 패치 제거 후 WireGuard 패치 복사
+          find patches/src/main/kotlin -type f -name '*.kt' -delete 2>/dev/null || true
+          mkdir -p patches/src/main/kotlin
+          cp -r "$TMPUNZIP/patches/src/main/kotlin/." patches/src/main/kotlin/
+
+          # 2) 템플릿 확장 모듈 자동 탐지 및 .mpe 이름 맞춤
+          EXT_DIR="$(find extensions -maxdepth 2 -name 'build.gradle.kts' ! -path '*/stub/*' -printf '%h\n' | sort | head -n 1)"
+          if [ -z "$EXT_DIR" ]; then
+            EXT_DIR="extensions/extension"
+          fi
+          EXT_NAME="$(basename "$EXT_DIR")"
+          echo "Detected extension module: $EXT_DIR (extensions/$EXT_NAME.mpe)"
+          find "$EXT_DIR/src/main/java" -type f -name '*.java' -delete 2>/dev/null || true
+          mkdir -p "$EXT_DIR/src/main/java"
+          cp -r "$TMPUNZIP/extensions/extension/src/main/java/." "$EXT_DIR/src/main/java/"
+          sed -i "s|extensions/extension.mpe|extensions/${EXT_NAME}.mpe|g" \
+            patches/src/main/kotlin/app/wgaddon/patches/wireguard/WireGuardAddonPatch.kt
+
+          rm -rf "$TMPUNZIP"
+
+      - name: Fetch verified WireGuard native payloads (.so) and licenses from seo-rii v2.2.0
+        run: |
+          set -euo pipefail
+          URL="https://github.com/seo-rii/morphe-wireguard-patches/releases/download/v2.2.0/morphe-wireguard-youtube-music-preview-2.2.0.mpp"
+          EXPECTED_SHA256="d10f3f8b2cc114a6d11e1e80d02b0fc435199839b7051b6a1768a481c3095bd3"
+          TMPDIR="$(mktemp -d)"
+          curl -fLsS "$URL" -o "$TMPDIR/upstream.mpp"
+          echo "$EXPECTED_SHA256  $TMPDIR/upstream.mpp" | sha256sum -c -
+          mkdir -p patches/src/main/resources
+          unzip -o "$TMPDIR/upstream.mpp" \
+            "wireguard/arm64-v8a/libmorphewireguard.so" \
+            "wireguard/x86_64/libmorphewireguard.so" \
+            "wireguard/licenses/*" \
+            -d patches/src/main/resources/
+          rm -rf "$TMPDIR"
+
+      - name: Build Android patch bundle (.mpp)
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :patches:buildAndroid --no-daemon
+
+      - name: Upload .mpp bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wireguard-standalone-addon-mpp
+          path: patches/build/libs/*.mpp
