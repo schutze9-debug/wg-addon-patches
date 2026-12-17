@@ -22,31 +22,157 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Unpack ZIP and adapt to template layout
+      - name: Unpack ZIP and apply Kotlin/R8 fixes
         run: |
           set -euo pipefail
           test -f wireguard-standalone-addon.zip
           TMPUNZIP="$(mktemp -d)"
           unzip -o wireguard-standalone-addon.zip -d "$TMPUNZIP"
 
-          echo "=== Template sample patch preview ==="
-          find patches/src/main/kotlin -type f -name '*.kt' -exec head -n 60 {} + || true
-
           # 1) 템플릿 샘플 패치 제거 후 WireGuard 패치 복사
           find patches/src/main/kotlin -type f -name '*.kt' -delete 2>/dev/null || true
           mkdir -p patches/src/main/kotlin
           cp -r "$TMPUNZIP/patches/src/main/kotlin/." patches/src/main/kotlin/
 
-          # 2) 템플릿 확장 모듈 자동 탐지 및 .mpe 이름 맞춤
+          # 2) 템플릿 확장 모듈 자동 탐지 및 Java 파일 복사
           EXT_DIR="$(find extensions -maxdepth 2 -name 'build.gradle.kts' ! -path '*/stub/*' -printf '%h\n' | sort | head -n 1)"
           if [ -z "$EXT_DIR" ]; then
             EXT_DIR="extensions/extension"
           fi
           EXT_NAME="$(basename "$EXT_DIR")"
-          echo "Detected extension module: $EXT_DIR (extensions/$EXT_NAME.mpe)"
           find "$EXT_DIR/src/main/java" -type f -name '*.java' -delete 2>/dev/null || true
           mkdir -p "$EXT_DIR/src/main/java"
           cp -r "$TMPUNZIP/extensions/extension/src/main/java/." "$EXT_DIR/src/main/java/"
+
+          # 3) R8가 JNI 브리지·Provider·Activity를 제거/난독화하지 않도록 보호 규칙 추가
+          cat <<'EOF' >> "$EXT_DIR/proguard-rules.pro"
+
+          -keep class app.morphe.extension.shared.wireguard.NativeTunnel { *; }
+          -keep class app.morphe.extension.shared.wireguard.NativeTunnel$InvalidProfileException { public <init>(java.lang.String); }
+          -keep class app.morphe.extension.shared.wireguard.WireGuardInitProvider { *; }
+          -keep class app.morphe.extension.shared.wireguard.WireGuardAddonActivity { *; }
+          EOF
+
+          # 4) documentElement 제거 및 Compatibility 객체 문법으로 WireGuardAddonPatch.kt 교체
+          cat <<'EOF' > patches/src/main/kotlin/app/wgaddon/patches/wireguard/WireGuardAddonPatch.kt
+          // SPDX-License-Identifier: GPL-3.0-only
+          package app.wgaddon.patches.wireguard
+
+          import app.morphe.patcher.patch.Compatibility
+          import app.morphe.patcher.patch.PatchException
+          import app.morphe.patcher.patch.listApkEntries
+          import app.morphe.patcher.patch.patch
+          import app.morphe.patcher.patch.resourceFile
+          import app.morphe.patcher.patch.resourceXml
+
+          private fun bundledResource(path: String): ByteArray? =
+              WireGuardNativePayload::class.java.classLoader
+                  ?.getResourceAsStream(path)
+                  ?.use { it.readBytes() }
+
+          private fun installStandaloneWireGuard(providerAuthority: String) {
+              val payloads = try {
+                  WireGuardNativePayload.selectAbis(listApkEntries("lib/")).associateWith { abi ->
+                      val bytes = bundledResource("wireguard/$abi/libmorphewireguard.so")
+                          ?: throw PatchException("Missing native library: wireguard/$abi/libmorphewireguard.so")
+                      WireGuardNativePayload.validateElf(abi, bytes)
+                      bytes
+                  }
+              } catch (ex: IllegalArgumentException) {
+                  throw PatchException(ex.message ?: "Invalid WireGuard native payload")
+              }
+
+              val licenseRoot = "wireguard/licenses"
+              val licenseIndex = bundledResource("$licenseRoot/INDEX")
+                  ?.toString(Charsets.UTF_8)
+                  ?.lines()
+                  ?.filter { it.isNotBlank() }
+                  ?: emptyList()
+
+              val licenses = licenseIndex.associateWith { relative ->
+                  if (relative.startsWith('/') || relative.split('/').any { it == ".." }) {
+                      throw PatchException("Invalid WireGuard license index entry: $relative")
+                  }
+                  bundledResource("$licenseRoot/$relative")
+                      ?: throw PatchException("Missing WireGuard license notice: $relative")
+              }
+
+              payloads.forEach { (abi, bytes) ->
+                  resourceFile("lib/$abi/libmorphewireguard.so", copy = false).apply {
+                      parentFile.mkdirs()
+                      writeBytes(bytes)
+                  }
+              }
+
+              licenses.forEach { (relative, bytes) ->
+                  resourceFile("assets/$licenseRoot/$relative", copy = false).apply {
+                      parentFile.mkdirs()
+                      writeBytes(bytes)
+                  }
+              }
+
+              resourceXml("AndroidManifest.xml").use { manifest ->
+                  val application = manifest.elements("application").first()
+                  application.setAttribute("android:extractNativeLibs", "true")
+
+                  application.appendChild("provider") {
+                      setAttribute("android:name", "app.morphe.extension.shared.wireguard.WireGuardInitProvider")
+                      setAttribute("android:authorities", providerAuthority)
+                      setAttribute("android:exported", "false")
+                      setAttribute("android:initOrder", "2147483647")
+                  }
+
+                  application.appendChild("activity") {
+                      setAttribute("android:name", "app.morphe.extension.shared.wireguard.WireGuardAddonActivity")
+                      setAttribute("android:exported", "true")
+                      setAttribute("android:excludeFromRecents", "true")
+                      setAttribute("android:label", "WireGuard 프록시")
+                      setAttribute("android:theme", "@android:style/Theme.DeviceDefault.NoActionBar")
+                  }
+              }
+          }
+
+          @Suppress("unused")
+          val wireGuardMusicAddonPatch = patch(
+              name = "WireGuard local proxy (Standalone Add-on)",
+              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행합니다. " +
+                  "공식 Morphe의 Network proxy 패치와 함께 선택해 사용하세요. 64비트 APK 전용.",
+              default = true,
+          ) {
+              extendWith("extensions/extension.mpe")
+              compatibleWith(
+                  Compatibility(
+                      name = "YouTube Music",
+                      packageName = "com.google.android.apps.youtube.music",
+                  )
+              )
+
+              execute {
+                  installStandaloneWireGuard("app.wgaddon.music.init")
+              }
+          }
+
+          @Suppress("unused")
+          val wireGuardYouTubeAddonPatch = patch(
+              name = "WireGuard local proxy (Standalone Add-on)",
+              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행합니다. " +
+                  "공식 Morphe의 Network proxy 패치와 함께 선택해 사용하세요. 64비트 APK 전용.",
+              default = true,
+          ) {
+              extendWith("extensions/extension.mpe")
+              compatibleWith(
+                  Compatibility(
+                      name = "YouTube",
+                      packageName = "com.google.android.youtube",
+                  )
+              )
+
+              execute {
+                  installStandaloneWireGuard("app.wgaddon.youtube.init")
+              }
+          }
+          EOF
+
           sed -i "s|extensions/extension.mpe|extensions/${EXT_NAME}.mpe|g" \
             patches/src/main/kotlin/app/wgaddon/patches/wireguard/WireGuardAddonPatch.kt
 
@@ -74,7 +200,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x gradlew
-          ./gradlew :patches:buildAndroid --no-daemon
+          if ! ./gradlew :patches:buildAndroid --no-daemon; then
+            echo "=== Compatibility class signature ==="
+            PATCHER_JAR="$(find ~/.gradle/caches -name 'morphe-patcher-*.jar' | head -n 1 || true)"
+            if [ -n "$PATCHER_JAR" ]; then
+              javap -cp "$PATCHER_JAR" -p app.morphe.patcher.patch.Compatibility || true
+            fi
+            exit 1
+          fi
 
       - name: Upload .mpp bundle artifact
         uses: actions/upload-artifact@v4
