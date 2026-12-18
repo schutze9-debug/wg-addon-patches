@@ -22,7 +22,7 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - name: Unpack ZIP and apply Kotlin/R8 fixes
+      - name: Unpack ZIP and apply auto-proxy + Kotlin/R8 fixes
         run: |
           set -euo pipefail
           test -f wireguard-standalone-addon.zip
@@ -44,7 +44,7 @@ jobs:
           mkdir -p "$EXT_DIR/src/main/java"
           cp -r "$TMPUNZIP/extensions/extension/src/main/java/." "$EXT_DIR/src/main/java/"
 
-          # 3) R8가 JNI 브리지·Provider·Activity를 제거/난독화하지 않도록 보호 규칙 추가
+          # 3) R8 보호 규칙 추가
           cat <<'EOF' >> "$EXT_DIR/proguard-rules.pro"
 
           -keep class app.morphe.extension.shared.wireguard.NativeTunnel { *; }
@@ -53,7 +53,231 @@ jobs:
           -keep class app.morphe.extension.shared.wireguard.WireGuardAddonActivity { *; }
           EOF
 
-          # 4) documentElement 제거 및 Compatibility 객체 문법으로 WireGuardAddonPatch.kt 교체
+          # 4) 공식 Morphe Network proxy 설정을 자동 동기화하는 WireGuardAddonRuntime.java 교체
+          cat <<'EOF' > "$EXT_DIR/src/main/java/app/morphe/extension/shared/wireguard/WireGuardAddonRuntime.java"
+          // SPDX-License-Identifier: GPL-3.0-only
+          package app.morphe.extension.shared.wireguard;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ShortcutInfo;
+          import android.content.pm.ShortcutManager;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.util.Base64;
+          import android.util.Log;
+
+          import java.io.IOException;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.ServerSocket;
+          import java.net.Socket;
+          import java.nio.charset.StandardCharsets;
+          import java.security.SecureRandom;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          public final class WireGuardAddonRuntime {
+              public enum State { DISABLED, READY, BLOCKED }
+
+              private static final String TAG = "WGAddon";
+              private static final String PREFS = "wg_addon_prefs";
+              private static final String KEY_ENABLED = "enabled";
+              private static final String KEY_PORT = "port";
+              private static final String KEY_PASSWORD = "password";
+              private static final String SHORTCUT_ID = "wg_addon_settings";
+
+              // 공식 Morphe SharedPreferences 이름 후보 (버전별 호환)
+              private static final String[] MORPHE_PREF_NAMES = {
+                  "morphe_prefs",
+                  "morphe",
+                  "revanced_prefs",
+                  "revanced"
+              };
+
+              public static final String LOOPBACK_HOST = "127.0.0.1";
+              public static final String USERNAME = "wireguard";
+              public static final int DEFAULT_PORT = 18080;
+
+              private static final byte[] FAILURE_RESPONSE =
+                      ("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                              .getBytes(StandardCharsets.US_ASCII);
+
+              private static volatile boolean initialized;
+              private static volatile State state = State.DISABLED;
+              private static volatile int activePort = DEFAULT_PORT;
+              private static volatile boolean restartRequired;
+              private static ServerSocket failureListener;
+
+              private WireGuardAddonRuntime() {}
+
+              static synchronized void initialize(Context context) {
+                  if (initialized) return;
+                  initialized = true;
+                  Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+                  registerShortcut(app);
+
+                  if (!isSavedEnabled(app)) {
+                      state = State.DISABLED;
+                      return;
+                  }
+
+                  final int port = getSavedPort(app);
+                  final String password = getOrCreatePassword(app);
+                  // 앱 부팅 시 공식 Morphe Network proxy 설정값을 항상 최신 상태로 자동 동기화
+                  syncMorpheProxySettings(app, true, port, password);
+
+                  final CountDownLatch latch = new CountDownLatch(1);
+                  Thread boot = new Thread(() -> {
+                      try {
+                          String config = WireGuardConfigStore.load(app);
+                          int bound = NativeTunnel.start(config, USERNAME, password, port);
+                          if (bound < 1 || bound > 65535) {
+                              NativeTunnel.stop();
+                              throw new IllegalStateException("Invalid local proxy port");
+                          }
+                          activePort = bound;
+                          state = State.READY;
+                      } catch (Exception | LinkageError ex) {
+                          Log.e(TAG, "WireGuard startup failed; blocking port " + port);
+                          state = State.BLOCKED;
+                          activePort = port;
+                          startFailureListener(port);
+                      } finally {
+                          latch.countDown();
+                      }
+                  }, "wg-addon-boot");
+                  boot.setDaemon(true);
+                  boot.start();
+                  try {
+                      latch.await(4, TimeUnit.SECONDS);
+                  } catch (InterruptedException ex) {
+                      Thread.currentThread().interrupt();
+                  }
+              }
+
+              /** 공식 Morphe의 Network proxy 설정 키를 자동으로 켜고 값을 채워 넣습니다. */
+              static void syncMorpheProxySettings(Context context, boolean enable, int port, String password) {
+                  for (String name : MORPHE_PREF_NAMES) {
+                      SharedPreferences mp = context.getSharedPreferences(name, Context.MODE_PRIVATE);
+                      SharedPreferences.Editor editor = mp.edit();
+                      editor.putBoolean("morphe_proxy_enabled", enable);
+                      if (enable) {
+                          editor.putString("morphe_proxy_host", LOOPBACK_HOST);
+                          editor.putInt("morphe_proxy_port", port);
+                          editor.putBoolean("morphe_proxy_https", false);
+                          editor.putBoolean("morphe_proxy_auth_enabled", true);
+                          editor.putString("morphe_proxy_auth_username", USERNAME);
+                          editor.putString("morphe_proxy_auth_password", password);
+                          editor.putBoolean("morphe_proxy_allow_direct_fallback", false);
+                      }
+                      editor.commit();
+                  }
+              }
+
+              private static void startFailureListener(int port) {
+                  ServerSocket listener = null;
+                  try {
+                      listener = new ServerSocket();
+                      listener.setReuseAddress(true);
+                      listener.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), port), 16);
+                      final ServerSocket server = listener;
+                      failureListener = server;
+                      Thread blocker = new Thread(() -> {
+                          while (!server.isClosed()) {
+                              try (Socket client = server.accept()) {
+                                  client.getOutputStream().write(FAILURE_RESPONSE);
+                              } catch (IOException ignored) {
+                                  if (server.isClosed()) break;
+                              }
+                          }
+                      }, "wg-addon-blocked");
+                      blocker.setDaemon(true);
+                      blocker.start();
+                  } catch (IOException ex) {
+                      if (listener != null) {
+                          try { listener.close(); } catch (IOException ignored) {}
+                      }
+                  }
+              }
+
+              private static void registerShortcut(Context context) {
+                  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return;
+                  try {
+                      ShortcutManager manager = context.getSystemService(ShortcutManager.class);
+                      if (manager == null) return;
+                      Intent intent = new Intent(context, WireGuardAddonActivity.class);
+                      intent.setAction(Intent.ACTION_VIEW);
+                      ShortcutInfo shortcut = new ShortcutInfo.Builder(context, SHORTCUT_ID)
+                              .setShortLabel("WireGuard 설정")
+                              .setLongLabel("WireGuard 프록시 설정")
+                              .setIcon(Icon.createWithResource(context, android.R.drawable.ic_lock_lock))
+                              .setIntent(intent)
+                              .build();
+                      manager.addDynamicShortcuts(Collections.singletonList(shortcut));
+                  } catch (Exception ex) {
+                      Log.w(TAG, "Dynamic shortcut registration skipped");
+                  }
+              }
+
+              private static SharedPreferences prefs(Context context) {
+                  return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              static boolean isSavedEnabled(Context context) {
+                  return prefs(context).getBoolean(KEY_ENABLED, false);
+              }
+
+              static void setSavedEnabled(Context context, boolean enabled) {
+                  prefs(context).edit().putBoolean(KEY_ENABLED, enabled).commit();
+                  syncMorpheProxySettings(context, enabled, getSavedPort(context), getOrCreatePassword(context));
+                  restartRequired = true;
+              }
+
+              static int getSavedPort(Context context) {
+                  int port = prefs(context).getInt(KEY_PORT, DEFAULT_PORT);
+                  return (port >= 1024 && port <= 65535) ? port : DEFAULT_PORT;
+              }
+
+              static void setSavedPort(Context context, int port) {
+                  prefs(context).edit().putInt(KEY_PORT, port).commit();
+                  if (isSavedEnabled(context)) {
+                      syncMorpheProxySettings(context, true, port, getOrCreatePassword(context));
+                  }
+                  restartRequired = true;
+              }
+
+              static synchronized String getOrCreatePassword(Context context) {
+                  SharedPreferences p = prefs(context);
+                  String existing = p.getString(KEY_PASSWORD, null);
+                  if (existing != null && existing.length() >= 16) return existing;
+                  return regeneratePassword(context);
+              }
+
+              static synchronized String regeneratePassword(Context context) {
+                  byte[] bytes = new byte[24];
+                  new SecureRandom().nextBytes(bytes);
+                  String password = Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+                  Arrays.fill(bytes, (byte) 0);
+                  prefs(context).edit().putString(KEY_PASSWORD, password).commit();
+                  if (isSavedEnabled(context)) {
+                      syncMorpheProxySettings(context, true, getSavedPort(context), password);
+                  }
+                  restartRequired = true;
+                  return password;
+              }
+
+              static State state() { return state; }
+              static int activePort() { return activePort; }
+              static boolean isRestartRequired() { return restartRequired; }
+              static void markRestartRequired() { restartRequired = true; }
+          }
+          EOF
+
+          # 5) documentElement 제거 및 Compatibility 객체 문법으로 WireGuardAddonPatch.kt 교체
           cat <<'EOF' > patches/src/main/kotlin/app/wgaddon/patches/wireguard/WireGuardAddonPatch.kt
           // SPDX-License-Identifier: GPL-3.0-only
           package app.wgaddon.patches.wireguard
@@ -135,8 +359,7 @@ jobs:
           @Suppress("unused")
           val wireGuardMusicAddonPatch = patch(
               name = "WireGuard local proxy (Standalone Add-on)",
-              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행합니다. " +
-                  "공식 Morphe의 Network proxy 패치와 함께 선택해 사용하세요. 64비트 APK 전용.",
+              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행하며, 공식 Morphe Network proxy 설정을 자동 연동합니다. 64비트 APK 전용.",
               default = true,
           ) {
               extendWith("extensions/extension.mpe")
@@ -155,8 +378,7 @@ jobs:
           @Suppress("unused")
           val wireGuardYouTubeAddonPatch = patch(
               name = "WireGuard local proxy (Standalone Add-on)",
-              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행합니다. " +
-                  "공식 Morphe의 Network proxy 패치와 함께 선택해 사용하세요. 64비트 APK 전용.",
+              description = "시스템 VPN 없이 앱 내부 WireGuard 로컬 HTTP 프록시를 실행하며, 공식 Morphe Network proxy 설정을 자동 연동합니다. 64비트 APK 전용.",
               default = true,
           ) {
               extendWith("extensions/extension.mpe")
@@ -200,14 +422,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x gradlew
-          if ! ./gradlew :patches:buildAndroid --no-daemon; then
-            echo "=== Compatibility class signature ==="
-            PATCHER_JAR="$(find ~/.gradle/caches -name 'morphe-patcher-*.jar' | head -n 1 || true)"
-            if [ -n "$PATCHER_JAR" ]; then
-              javap -cp "$PATCHER_JAR" -p app.morphe.patcher.patch.Compatibility || true
-            fi
-            exit 1
-          fi
+          ./gradlew :patches:buildAndroid --no-daemon
 
       - name: Upload .mpp bundle artifact
         uses: actions/upload-artifact@v4
